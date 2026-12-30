@@ -6,3 +6,4 @@ yfinance
 tzdata
 lxml
 html5lib
+finance-datareader
