@@ -13,15 +13,13 @@
 
 import datetime as dt          # 날짜 계산에 사용
 import html as _html           # 종목명·코드를 HTML에 넣을 때 escape 용
-import io                      # 문자열을 파일처럼 다루기 위해
-import time                    # 페이지를 넘길 때 잠깐 쉬어 주기 위해
 
 import pandas as pd            # 표(데이터프레임) 다루기
 import plotly.graph_objects as go       # 그래프 그리기
 from plotly.subplots import make_subplots   # 축이 두 개인 그래프용
-import requests                # 웹 페이지 내용 받아오기
 import streamlit as st         # 웹 화면 만들기
 import yfinance as yf          # 야후 파이낸스에서 주가 받아오기
+from FinanceDataReader.naver.snap import investors   # 네이버 증권 외국인·기관 매매동향
 
 
 # ── 1. 페이지 기본 설정 ────────────────────────────────────────
@@ -124,16 +122,6 @@ st.markdown(APP_CSS, unsafe_allow_html=True)
 # 다른 페이지들과 같은 팔레트 (인디고 · 그린 · 레드)
 INDIGO, POS_COLOR, NEG_COLOR = "#4f46e5", "#0e9f6e", "#e02424"
 
-# 네이버 증권은 브라우저가 아닌 접속을 막기 때문에,
-# "나 브라우저야" 라고 알려 주는 표식(User-Agent)을 붙여서 요청합니다.
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/123.0 Safari/537.36"
-    ),
-    "Referer": "https://finance.naver.com/",
-}
-
 
 # ── 2. 도우미 함수들 ───────────────────────────────────────────
 def is_korean(ticker: str) -> bool:
@@ -171,46 +159,6 @@ def format_shares(value: float) -> str:
     if v >= 1_0000:
         return f"{sign}{v / 1_0000:,.1f}만 주"
     return f"{sign}{v:,.0f}주"
-
-
-def to_number(series: pd.Series) -> pd.Series:
-    """'1,234' '50.12%' '+56' 같은 글자를 숫자로 바꿉니다. 못 바꾸면 비워 둡니다."""
-    return pd.to_numeric(
-        series.astype(str)
-              .str.replace(",", "", regex=False)
-              .str.replace("%", "", regex=False)
-              .str.replace("+", "", regex=False)
-              .str.strip(),
-        errors="coerce",
-    )
-
-
-def flatten_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    네이버 표는 열 이름이 2층('외국인' / '보유율')으로 되어 있습니다.
-    이를 '외국인 보유율' 처럼 한 줄로 합쳐서 다루기 쉽게 만듭니다.
-    """
-    if isinstance(df.columns, pd.MultiIndex):
-        cols = []
-        for tup in df.columns:
-            # 같은 말이 두 번 반복되면(예: '날짜'/'날짜') 한 번만 씁니다.
-            parts = [str(p) for p in tup if "Unnamed" not in str(p)]
-            uniq = list(dict.fromkeys(parts))
-            cols.append(" ".join(uniq))
-        df = df.copy()
-        df.columns = cols
-    else:
-        df = df.copy()
-        df.columns = [str(c) for c in df.columns]
-    return df
-
-
-def pick_column(columns, *keywords):
-    """열 이름 목록에서 키워드를 모두 포함하는 첫 번째 열을 찾아 줍니다."""
-    for c in columns:
-        if all(k in c for k in keywords):
-            return c
-    return None
 
 
 # ── 3. 데이터 불러오기 함수 ────────────────────────────────────
@@ -252,85 +200,40 @@ def load_name(ticker: str) -> str:
         return ticker
 
 
-def parse_naver_table(html: str) -> pd.DataFrame:
-    """
-    네이버 증권 HTML에서 '외국인·기관 매매동향' 표만 골라 정리합니다.
-    한 페이지에 20거래일치가 들어 있습니다.
-    """
-    try:
-        tables = pd.read_html(io.StringIO(html))
-    except ValueError:
-        return pd.DataFrame()            # 표가 하나도 없는 페이지
-
-    for raw in tables:
-        t = flatten_columns(raw)
-        cols = list(t.columns)
-
-        col_date = pick_column(cols, "날짜")
-        col_rate = pick_column(cols, "보유율")
-        if col_date is None or col_rate is None:
-            continue                     # 우리가 찾는 표가 아님
-
-        col_close = pick_column(cols, "종가")
-        col_hold = pick_column(cols, "보유주수")
-        col_net = pick_column(cols, "외국인", "순매매")
-        col_inst = pick_column(cols, "기관", "순매매")
-
-        out = pd.DataFrame()
-        out["날짜"] = pd.to_datetime(t[col_date], errors="coerce")
-        out["외국인 보유율"] = to_number(t[col_rate])
-        if col_close:
-            out["종가"] = to_number(t[col_close])
-        if col_hold:
-            out["외국인 보유주수"] = to_number(t[col_hold])
-        if col_net:
-            out["외국인 순매매량"] = to_number(t[col_net])
-        if col_inst:
-            out["기관 순매매량"] = to_number(t[col_inst])
-
-        # 표 사이사이의 빈 줄(구분선)을 걷어 냅니다.
-        out = out.dropna(subset=["날짜", "외국인 보유율"])
-        if not out.empty:
-            return out
-
-    return pd.DataFrame()
-
-
 @st.cache_data(ttl=1800, show_spinner=False)
-def load_foreign_naver(code: str, pages: int = 13) -> pd.DataFrame:
+def fetch_foreign(code: str, days: int) -> pd.DataFrame:
     """
-    네이버 증권에서 외국인 보유율·순매매량을 가져옵니다.
-
-    한 페이지가 20거래일이라, 13페이지면 약 260거래일(1년치)입니다.
-    돌려주는 표의 열: 날짜 / 종가 / 외국인 보유율 / 외국인 보유주수 /
-                     외국인 순매매량 / 기관 순매매량
+    네이버 증권에서 최근 days 거래일의 외국인·기관 매매동향을 받아옵니다.
+    실패하면 오류를 그대로 냅니다. (오류는 캐시에 남지 않아 다음 번에 다시 시도합니다)
     """
-    url = "https://finance.naver.com/item/frgn.naver"
-    frames = []
+    raw = investors(code, count=days).reset_index()
+    df = raw.rename(columns={
+        "외국인보유율": "외국인 보유율",
+        "외국인보유주수": "외국인 보유주수",
+        "외국인순매매량": "외국인 순매매량",
+        "기관순매매량": "기관 순매매량",
+    })
+    df = df[["날짜", "종가", "외국인 보유율", "외국인 보유주수",
+             "외국인 순매매량", "기관 순매매량"]]
 
-    with requests.Session() as sess:
-        sess.headers.update(HEADERS)
-        for page in range(1, pages + 1):
-            try:
-                res = sess.get(url, params={"code": code, "page": page}, timeout=8)
-                res.encoding = "euc-kr"          # 네이버 증권은 euc-kr 인코딩입니다
-                if res.status_code != 200:
-                    break
-                part = parse_naver_table(res.text)
-            except Exception:
-                break                            # 중간에 막히면 모은 데까지만 사용
+    # 날짜는 시각·시간대를 떼고, 나머지는 모두 일반 숫자로 맞춥니다.
+    df["날짜"] = pd.to_datetime(df["날짜"]).dt.tz_localize(None).dt.normalize()
+    for c in df.columns[1:]:
+        df[c] = pd.to_numeric(df[c], errors="coerce").astype("float64")
 
-            if part.empty:
-                break                            # 더 이상 데이터가 없는 페이지
-            frames.append(part)
-            time.sleep(0.15)                     # 서버에 부담 주지 않도록 잠깐 쉬기
-
-    if not frames:
-        return pd.DataFrame()
-
-    df = pd.concat(frames, ignore_index=True)
-    df = df.drop_duplicates(subset=["날짜"])
+    df = df.dropna(subset=["날짜", "외국인 보유율"]).drop_duplicates(subset=["날짜"])
+    if df.empty:
+        raise ValueError("받아온 자료에 외국인 보유율이 없습니다")
     return df.sort_values("날짜").reset_index(drop=True)
+
+
+def load_foreign_naver(code: str, days: int = 260) -> pd.DataFrame:
+    """외국인 수급 표를 돌려줍니다. 실패하면 이유를 화면에 적고 빈 표를 돌려줍니다."""
+    try:
+        return fetch_foreign(code, days)
+    except Exception as e:
+        st.caption(f"⚠️ {code} 외국인 수급 조회 실패: {type(e).__name__} — {e}")
+        return pd.DataFrame()
 
 
 # ── 4. 화면 맨 위: 제목과 다른 페이지 바로가기 ──────────────────
